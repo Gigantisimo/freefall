@@ -437,7 +437,9 @@ async def _run_async(args, cfg: Config) -> int:
     executor = Executor(exec_backend, clock, killswitch, live=live)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
-    tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    # One-shot CLI runs get an in-memory task store: reusing ~/.freefall/tasks.sqlite
+    # would show old tasks to the planner and derail the next run.
+    tasks = TaskStore(session=tele.session_id)
     from .act.ax import element_chain
 
     brain = Brain(
