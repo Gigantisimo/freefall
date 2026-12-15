@@ -99,6 +99,30 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+def test_opencode_go_session_header_and_reasoning_effort(mock, monkeypatch):
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 5"}}]}]))
+    monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "oc_sk_test")
+    monkeypatch.setenv("FREEFALL_REASONING_EFFORT", "none")
+    p = get_provider("openai-compatible:deepseek-v4.1-flash", Config())
+    assert collect(p, images=()) == ["wait 5"]
+    req = seen[0]
+    assert req.url.host == "opencode.ai" and req.url.path == "/inference/go/openai/v1/chat/completions"
+    assert req.headers["authorization"] == "Bearer oc_sk_test"
+    assert len(req.headers["x-opencode-session"]) == 32
+    body = json.loads(req.content)
+    assert body["model"] == "deepseek-v4.1-flash" and body["reasoning_effort"] == "none"
+    # No reasoning effort unless asked; the session header is OpenCode-only.
+    monkeypatch.delenv("FREEFALL_REASONING_EFFORT")
+    q = get_provider("openai-compatible:deepseek-v4.1-flash", Config())
+    collect(q, images=())
+    assert q.headers()["x-opencode-session"] != req.headers["x-opencode-session"]
+    assert "reasoning_effort" not in json.loads(seen[1].content)
+    local = get_provider("ollama:llava", Config())
+    collect(local, images=())
+    assert "x-opencode-session" not in seen[2].headers and "reasoning_effort" not in json.loads(seen[2].content)
+
+
 def test_http_error_is_sanitized(mock, monkeypatch):
     mock(lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"}))
     p = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))

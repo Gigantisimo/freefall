@@ -2,7 +2,10 @@
 server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 from __future__ import annotations
 
+import os
+import uuid
 from typing import AsyncIterator, Sequence
+from urllib.parse import urlsplit
 
 from ..commands import model_space
 from ..redact import redact
@@ -42,6 +45,8 @@ class OpenAICompatibleProvider:
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
+        self._session_id = uuid.uuid4().hex
+        self._is_opencode = (urlsplit(base_url).hostname or "").lower() == "opencode.ai"
         self.timing = StreamTiming()
         # One endpoint, many vendors' models: Gemini models (e.g. OpenRouter's
         # google/gemini-*) point on a 0-1000 grid, the rest in pixels.
@@ -51,10 +56,18 @@ class OpenAICompatibleProvider:
         h = {"content-type": "application/json"}
         if self._key:
             h["authorization"] = f"Bearer {self._key}"
+        # OpenCode Go's gateway rejects inference requests without a session id.
+        if self._is_opencode:
+            h["x-opencode-session"] = self._session_id
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        return build_payload(self.model, messages, images, max_tokens)
+        p = build_payload(self.model, messages, images, max_tokens)
+        # Opt-in: "none" turns thinking off on OpenCode Go (DeepSeek, Claude, GPT, ...).
+        effort = os.environ.get("FREEFALL_REASONING_EFFORT", "").strip()
+        if effort:
+            p["reasoning_effort"] = effort
+        return p
 
     async def stream(
         self,
