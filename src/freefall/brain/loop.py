@@ -126,6 +126,9 @@ class Brain:
         # None = no tables here, coordinates only.
         self.elements = elements
         self.table = None  # the table shown to the model this turn
+        # Live no-op check: the frame shown to the previous acting turn.
+        self._prev_frame: Frame | None = None
+        self._prev_acted = False
         self.decider = decider
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
@@ -414,6 +417,13 @@ class Brain:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
+        if self._prev_acted and self._prev_frame is not None and not self.cfg.dry_run:
+            newest = self.ring.newest()
+            if newest is None or newest.jpeg == self._prev_frame.jpeg:
+                self.feedback.append(
+                    "No detectable screen change after the last commands. They may have missed or done nothing; "
+                    "check the screenshot before repeating them."
+                )
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
@@ -572,6 +582,8 @@ class Brain:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        self._prev_frame = frame
+        self._prev_acted = bool(self._turn_mutated and not stopped and not self.cfg.dry_run)
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
