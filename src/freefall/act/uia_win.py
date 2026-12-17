@@ -29,11 +29,14 @@ def _helper_script() -> Path:
 class WindowsUia:
     """Element-table provider (`wait_for`/`for_frame`) and action backend (`act`)."""
 
-    def __init__(self, app: str, ring=None, display=None, timeout: float = 20.0) -> None:
+    def __init__(self, app: str, ring=None, display=None, timeout: float = 20.0, *,
+                 pid: int | None = None, hwnd: int | None = None) -> None:
         self.app = app.strip()
         self.ring = ring
         self.display = display
         self.timeout = timeout
+        self.pid = int(pid) if pid else None
+        self.hwnd = int(hwnd) if hwnd else None
         self.last_error: str | None = None
         self.window: dict | None = None
         self._proc: subprocess.Popen | None = None
@@ -99,11 +102,21 @@ class WindowsUia:
             return resp
 
     # ------------------------------------------------------------------ element API
+    def _target(self) -> dict:
+        req: dict = {"app": self.app}
+        if self.pid:
+            req["pid"] = self.pid
+        if self.hwnd:
+            req["hwnd"] = self.hwnd
+        return req
+
     def probe(self) -> dict:
-        resp = self._call({"op": "probe", "app": self.app})
+        resp = self._call({"op": "probe", **self._target()})
         if not resp.get("ok"):
             raise UiaError(str(resp.get("error") or f"target app {self.app!r} was not found"))
         self.window = resp
+        if resp.get("hwnd"):
+            self.hwnd = int(resp["hwnd"])
         return resp
 
     def _mapping(self, width: int, height: int):
@@ -118,7 +131,7 @@ class WindowsUia:
         return Mapping(width, height, 0.0, 0.0, float(width), float(height), 0)
 
     def read_table(self, seq: int, width: int, height: int) -> ElementTable:
-        resp = self._call({"op": "table", "app": self.app})
+        resp = self._call({"op": "table", **self._target()})
         if not resp.get("ok"):
             raise UiaError(str(resp.get("error") or "UI Automation table read failed"))
         self.window = resp.get("window") or self.window
@@ -172,10 +185,14 @@ class WindowsUia:
         return t if t is not None and t.fits(width, height) else None
 
     # ------------------------------------------------------------------- action API
-    def act(self, verb: str, n: int, text: str | None = None) -> str:
+    def act(self, verb: str, n: int, text: str | None = None, *, direction: str | None = None,
+            count: int = 1) -> str:
         req = {"op": "act", "verb": verb, "n": int(n)}
         if text is not None:
             req["text"] = text
+        if verb == "el_scroll":
+            req["direction"] = direction or "down"
+            req["count"] = int(count)
         resp = self._call(req)
         if not resp.get("ok"):
             raise UiaError(str(resp.get("error") or "UI Automation action failed")[:300])

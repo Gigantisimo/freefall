@@ -40,7 +40,7 @@ VERB_ALIASES = {
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
-ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
+ELEMENT_VERBS = {"el_press", "el_type", "el_focus", "el_scroll"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 STRING_VERBS = {"type", "say", "done", "note", "point"}
@@ -211,6 +211,34 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     return Command(kind, args, line, index, source=raw if raw != line else None)
 
 
+def _element_scroll_line(verb: str, verb_raw: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
+    """`scroll #N up|down|left|right [count]`: scroll a scrollable element by pages."""
+    m = _ELEMENT.match(rest)
+    if not m:
+        return None if verb_raw[0].isupper() else Rejected(raw, "scroll #N needs up, down, left or right", index)
+    n, tail = int(m.group(1)), m.group(2).strip()
+    if not 1 <= n <= MAX_ELEMENT_ID:
+        return Rejected(raw, f"no element #{n} in the table", index)
+    parts = tail.split()
+    if not parts or parts[0].lower() not in {"up", "down", "left", "right"}:
+        return Rejected(raw, "scroll #N needs up, down, left or right", index)
+    direction = parts[0].lower()
+    count = 1
+    if len(parts) > 1:
+        if len(parts) > 2 or not parts[1].isdigit() or not 1 <= int(parts[1]) <= 10:
+            return Rejected(raw, "scroll count must be one number from 1 to 10", index)
+        count = int(parts[1])
+    if elements is None:
+        return Rejected(raw, "no element table this turn; use coordinates", index)
+    el = elements.get(n)
+    if not isinstance(el, dict):
+        return Rejected(raw, f"no element #{n} in the table", index)
+    args: dict[str, Any] = {"el": n, "element": el, "table": getattr(elements, "table", None),
+                            "direction": direction, "count": count}
+    line = f"scroll #{n} {direction}" + (f" {count}" if count != 1 else "")
+    return Command("el_scroll", args, line, index, source=raw if raw != line else None)
+
+
 def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0,
                elements=None) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
@@ -243,6 +271,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
 
+    if verb == "scroll" and rest.startswith("#"):
+        return _element_scroll_line(verb, m.group(1), rest, raw, index, elements)
     if verb == "focus" or (verb in {"press", "click", "type"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 

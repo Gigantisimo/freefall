@@ -415,28 +415,44 @@ async def _run_async(args, cfg: Config) -> int:
     tele.event("session", version=__version__, live=live, provider=provider.name, decider=decider_spec,
                config={k: v for k, v in cfg.public_dict().items() if k not in {"key_envs", "base_urls"}})
 
-    try:
-        display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
-    except Exception as exc:
-        out(f"capture unavailable: {exc}")
-        tele.close()
-        return 2
-    ring = FrameRing(cfg.ring_size)
-    capturer = Capturer(
-        backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
-        gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
-    )
-    unit = "px" if sys.platform == "win32" else "pt"
-    out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
-        f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
+    from .types import DisplayGeometry
 
+    mode = getattr(args, "mode", "pixels")
+    background = mode == "background"
+    browser_mode = mode == "browser"
+    ring = FrameRing(cfg.ring_size)
     uia = None
-    background = getattr(args, "mode", "pixels") == "background"
-    if background:
+    cdp = None
+    bg_capture = getattr(args, "bg_capture", "window")
+
+    if browser_mode:
+        from .act.cdp_browser import CdpBrowser
+
+        cdp = CdpBrowser(args.url)
+        try:
+            await asyncio.to_thread(cdp.start)
+        except Exception as exc:
+            out(f"browser unavailable: {exc}")
+            cdp.close()
+            tele.close()
+            await aclose_all()
+            return 2
+        display = cdp.geometry
+        backend = cdp
+        out(f"browser: headless Chrome via CDP, url={args.url!r}, viewport {cdp.viewport[0]}x{cdp.viewport[1]} "
+            "(hidden window, isolated profile; your desktop is left alone)")
+    elif background:
         from .act.uia_win import WindowsUia
 
-        uia = WindowsUia(args.private, ring=ring, display=display)
+        try:
+            pid = getattr(args, "private_pid", None)
+            raw_hwnd = getattr(args, "private_hwnd", None)
+            hwnd = int(str(raw_hwnd), 0) if raw_hwnd else None
+        except ValueError:
+            out("--private-hwnd must be a window handle (decimal or 0x...)")
+            tele.close()
+            return 2
+        uia = WindowsUia(args.private, ring=ring, display=None, pid=pid, hwnd=hwnd)
         try:
             info = await asyncio.to_thread(uia.probe)
         except Exception as exc:
@@ -445,14 +461,77 @@ async def _run_async(args, cfg: Config) -> int:
             tele.close()
             await aclose_all()
             return 2
-        out(f"private target: {info.get('title', '')!r} app={args.private} pid={info.get('pid')} "
-            f"hwnd={info.get('hwnd')} (UI Automation elements; capture stays whole display; "
-            "pointer/keyboard input disabled)")
+        hwnd = int(info.get("hwnd") or 0)
+        if bg_capture == "screen":
+            try:
+                display = pick_display(cfg.display)
+                backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+            except Exception as exc:
+                out(f"capture unavailable: {exc}")
+                uia.close()
+                tele.close()
+                await aclose_all()
+                return 2
+            out(f"private target: {info.get('title', '')!r} app={args.private} pid={info.get('pid')} hwnd={hwnd} "
+                "(UI Automation elements; capture=screen, whole display visible)")
+        else:
+            from .act.printwindow import PrintWindowBackend, window_bounds
+
+            try:
+                left, top, w, h = window_bounds(hwnd)
+            except Exception as exc:
+                out(f"background target unavailable: {exc}")
+                uia.close()
+                tele.close()
+                await aclose_all()
+                return 2
+            display = DisplayGeometry(1, float(left), float(top), float(w), float(h), 1.0, True)
+            backend = PrintWindowBackend(hwnd)
+            try:  # fail early when PrintWindow returns blank (WinUI/GPU apps)
+                await asyncio.to_thread(backend.grab, display, cfg.max_edge)
+            except Exception as exc:
+                out(f"per-window capture unavailable: {exc}")
+                uia.close()
+                tele.close()
+                await aclose_all()
+                return 2
+            out(f"private target: {info.get('title', '')!r} app={args.private} pid={info.get('pid')} hwnd={hwnd} "
+                f"(UI Automation elements; per-window capture {w}x{h} px; pointer/keyboard input disabled)")
+        uia.ring = ring
+        uia.display = display
+    else:
+        try:
+            display = pick_display(cfg.display)
+            backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        except Exception as exc:
+            out(f"capture unavailable: {exc}")
+            tele.close()
+            return 2
+
+    capturer = Capturer(
+        backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
+        gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+    )
+    if browser_mode:
+        out(f"capture: cdp page {display.width_pt:.0f}x{display.height_pt:.0f} css px, <= {cfg.max_edge} px, "
+            f"{cfg.fps:g} fps max")
+    elif background and bg_capture == "screen":
+        unit = "px" if sys.platform == "win32" else "pt"
+        out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
+            f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
+    elif background:
+        out(f"capture: {backend.name} window {display.width_pt:.0f}x{display.height_pt:.0f} px, <= {cfg.max_edge} px, "
+            f"{cfg.fps:g} fps max")
+    else:
+        unit = "px" if sys.platform == "win32" else "pt"
+        out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
+            f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
     capturer.start()
 
     killswitch = KillSwitch()
-    exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live, element_backend=uia, background=background)
+    exec_backend = make_input_backend(live and mode == "pixels")
+    executor = Executor(exec_backend, clock, killswitch, live=live, element_backend=uia, background=background,
+                        direct_backend=cdp)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
     # One-shot CLI runs get an in-memory task store: reusing ~/.freefall/tasks.sqlite
@@ -472,19 +551,21 @@ async def _run_async(args, cfg: Config) -> int:
     )
 
     monitor = None
+    interrupt_on_user = live and mode == "pixels"
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
         monitor = UserInputMonitor(
             killswitch,
-            on_user_input=(lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}")) if live else None,
+            on_user_input=(lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}"))
+            if interrupt_on_user else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
-            if live:
+            if live and mode == "pixels":
                 out("refusing --live without the input monitor")
                 monitor.stop()
                 tasks.close()
@@ -493,9 +574,12 @@ async def _run_async(args, cfg: Config) -> int:
                 capturer.stop()
                 if uia:
                     uia.close()
+                if cdp:
+                    cdp.close()
                 return 2
         else:
-            out("input tap on: Esc twice within 1 s stops everything" + ("; your input pauses the agent" if live else ""))
+            out("input tap on: Esc twice within 1 s stops everything"
+                + ("; your input pauses the agent" if interrupt_on_user else "; your input does not pause this mode"))
 
     task_text = args.text
     voice_task = None
@@ -521,6 +605,8 @@ async def _run_async(args, cfg: Config) -> int:
             monitor.stop()
         if uia:
             uia.close()
+        if cdp:
+            cdp.close()
         if voice_task:
             voice_task.cancel()
         await aclose_all()
@@ -578,7 +664,9 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
-    background = getattr(args, "mode", "pixels") == "background"
+    mode = getattr(args, "mode", "pixels")
+    background = mode == "background"
+    browser_mode = mode == "browser"
     private = getattr(args, "private", None)
     if background:
         if sys.platform != "win32":
@@ -587,21 +675,32 @@ def cmd_run(args) -> int:
         if not private or not private.strip():
             print("refusing --mode background: pass --private APP (executable name, e.g. CalculatorApp, explorer, notepad)")
             return 2
-    elif private:
-        print("refusing --private: use --mode background (UI Automation Background mode)")
+    elif private or getattr(args, "private_pid", None) or getattr(args, "private_hwnd", None) or getattr(args, "bg_capture", "window") != "window":
+        print("refusing --private/--private-pid/--private-hwnd/--bg-capture: they only work with --mode background")
+        return 2
+    if browser_mode:
+        url = (getattr(args, "url", None) or "").strip()
+        if not url.startswith(("http://", "https://")):
+            print("refusing --mode browser: pass --url http(s)://...")
+            return 2
+    elif getattr(args, "url", None):
+        print("refusing --url: it only works with --mode browser")
         return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
                   "so it runs in dry-run only. Pick a real model for --live.")
             return 2
-        if sys.platform == "win32" and args.no_tap:
+        if sys.platform == "win32" and args.no_tap and mode == "pixels":
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
         cfg.dry_run = False
         if not args.yes_live:
             if background:
                 print(f"LIVE Background mode acts on {private!r} through UI Automation without moving the pointer. "
+                      "Esc twice stops it.")
+            elif browser_mode:
+                print("LIVE browser mode controls a hidden headless Chrome page over CDP; your desktop is not touched. "
                       "Esc twice stops it.")
             else:
                 print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
@@ -726,11 +825,20 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
-    r.add_argument("--mode", choices=["pixels", "background"], default="pixels",
+    r.add_argument("--mode", choices=["pixels", "background", "browser"], default="pixels",
                    help="pixels: screen + mouse/keyboard input (default); background: act on UI Automation "
-                        "elements of --private APP without moving the pointer (Windows)")
+                        "elements of --private APP without moving the pointer (Windows); browser: control a hidden "
+                        "headless Chrome page over CDP (needs --url)")
     r.add_argument("--private", metavar="APP",
                    help="target app executable name for --mode background (e.g. CalculatorApp, explorer, notepad)")
+    r.add_argument("--private-pid", type=int, metavar="PID",
+                   help="narrow --mode background to one process id (when several windows share the app name)")
+    r.add_argument("--private-hwnd", metavar="HWND",
+                   help="narrow --mode background to one top-level window handle (decimal or 0x hex)")
+    r.add_argument("--bg-capture", choices=["window", "screen"], default="window",
+                   help="background capture: window = target window only via PrintWindow (default, private); "
+                        "screen = whole display (needed for some WinUI/GPU apps); works with --mode background")
+    r.add_argument("--url", help="start URL (http/https) for --mode browser")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")

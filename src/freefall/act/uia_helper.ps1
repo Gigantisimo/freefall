@@ -45,11 +45,37 @@ function Get-TypeName($el) {
     } catch { return '' }
 }
 
-function Find-TargetWindows([string]$app) {
+function Make-Match($w, [string]$via, [int]$order) {
+    $c = Get-Current $w
+    if ($null -eq $c) { return $null }
+    try { $r = $c.BoundingRectangle } catch { return $null }
+    return [pscustomobject]@{ El = $w; Title = [string]$c.Name; Pid = [int]$c.ProcessId; Class = [string]$c.ClassName; Via = $via
+        Hwnd = [int64]$c.NativeWindowHandle; Left = [double]$r.Left; Top = [double]$r.Top
+        Width = [double]$r.Width; Height = [double]$r.Height; Offscreen = [bool]$c.IsOffscreen; Order = $order }
+}
+
+function Find-TargetWindows([string]$app, [int64]$onlyHwnd = 0, [int]$onlyPid = 0) {
+    if ($onlyHwnd -gt 0) {
+        try {
+            $w = $AE::FromHandle([IntPtr]$onlyHwnd)
+            $m = Make-Match $w 'hwnd' 1
+            if ($null -eq $m) { return @{ ok = $false; error = "window handle $onlyHwnd is not available" } }
+            return @{ ok = $true; windows = @($m); pid_count = 1 }
+        } catch {
+            return @{ ok = $false; error = "window handle $onlyHwnd not found ($($_.Exception.Message))" }
+        }
+    }
     $name = $app.Trim()
     if ($name.ToLower().EndsWith('.exe')) { $name = $name.Substring(0, $name.Length - 4) }
-    $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
-    if ($procs.Count -eq 0) { return @{ ok = $false; error = "no running process named '$name'; start the app first" } }
+    $procs = @()
+    if ($onlyPid -gt 0) {
+        $p = Get-Process -Id $onlyPid -ErrorAction SilentlyContinue
+        if ($null -eq $p) { return @{ ok = $false; error = "no running process with pid $onlyPid" } }
+        $procs = @($p); $name = [string]$p.ProcessName
+    } else {
+        $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+        if ($procs.Count -eq 0) { return @{ ok = $false; error = "no running process named '$name'; start the app first" } }
+    }
     $pids = @{}
     foreach ($p in $procs) { $pids[[int]$p.Id] = $true }
 
@@ -57,7 +83,6 @@ function Find-TargetWindows([string]$app) {
     $winCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
     $wins = $root.FindAll($TS::Children, $winCond)
     $matches = @()
-    $considered = @()
     $idx = 0
     foreach ($w in $wins) {
         $idx++
@@ -67,7 +92,7 @@ function Find-TargetWindows([string]$app) {
         $cls = [string]$c.ClassName
         $title = [string]$c.Name
         if ($title.Length -eq 0) { continue }
-        $r = $c.BoundingRectangle
+        try { $r = $c.BoundingRectangle } catch { continue }
         if ($r.Width -lt 80 -or $r.Height -lt 60) { continue }
         if ($title -eq 'Program Manager' -or $cls -eq 'Progman' -or $cls -eq 'Shell_TrayWnd') { continue }
         $matched = $pids.ContainsKey($wpid)
@@ -89,9 +114,11 @@ function Find-TargetWindows([string]$app) {
             Width = [double]$r.Width; Height = [double]$r.Height; Offscreen = [bool]$c.IsOffscreen; Order = $idx }
     }
     if ($matches.Count -eq 0) {
-        return @{ ok = $false; error = "no visible top-level window found for '$name'" }
+        $extra = ''
+        if ($onlyPid -gt 0) { $extra = " (pid $onlyPid)" }
+        return @{ ok = $false; error = "no visible top-level window found for '$name'$extra" }
     }
-    # Prefer the frontmost on-screen non-minimized window (EnumWindows/UIA order is z-order).
+    # Prefer the frontmost on-screen non-minimized window (UIA order approximates z-order).
     $on = @($matches | Where-Object { -not $_.Offscreen -and $_.Height -ge 150 -and $_.Title.Length -gt 0 })
     if ($on.Count -eq 0) { $on = $matches }
     return @{ ok = $true; windows = $on; pid_count = $pids.Count }
@@ -129,8 +156,8 @@ function Clean-Text([object]$value, [int]$max = 200) {
     return $s
 }
 
-function Get-Table([string]$app) {
-    $found = Find-TargetWindows $app
+function Get-Table([string]$app, [int64]$onlyHwnd = 0, [int]$onlyPid = 0) {
+    $found = Find-TargetWindows $app $onlyHwnd $onlyPid
     if (-not $found.ok) { return $found }
     $win = $found.windows[0]
     $rootEl = $win.El
@@ -148,17 +175,25 @@ function Get-Table([string]$app) {
         $c = Get-Current $node
         if ($null -eq $c) { continue }
         $type = ''
-        try { $type = $c.ControlType.ProgrammaticName } catch { $type = '' }
-        if ($type.StartsWith('ControlType.')) { $type = $type.Substring(12) }
-        $isContainer = ($type -eq '') -or ($type -eq 'Window' -and $visited -gt 1) -or ($type -in @('Table', 'DataGrid', 'List', 'Tree', 'ToolBar', 'MenuBar', 'Header'))
+        try {
+            $tp = $c.ControlType
+            if ($null -ne $tp) {
+                $pn = [string]$tp.ProgrammaticName
+                if ($pn.StartsWith('ControlType.')) { $type = $pn.Substring(12) } else { $type = $pn }
+            }
+        } catch { $type = '' }
+        $isContainer = ($type -eq '') -or ($type -eq 'Window' -and $visited -gt 1) -or ($type -in @('ToolBar', 'MenuBar', 'Header'))
         if (-not $isContainer) {
-            $r = $c.BoundingRectangle
-            $name = Clean-Text $c.Name
-            $off = [bool]$c.IsOffscreen
-            $w = [double]$r.Width; $h = [double]$r.Height
-            if (-not $off -and $w -gt 1 -and $h -gt 1 -and $type -ne 'Pane' -and $type -ne 'Group' -and $type -ne 'Custom' -and $type -ne 'TitleBar' -and $type -ne 'ScrollBar' -and $type -ne 'Separator' -and $type -ne 'Thumb') {
+            try { $r = $c.BoundingRectangle } catch { $r = $null }
+            if ($null -ne $r) {
+                $name = Clean-Text $c.Name
+                $off = [bool]$c.IsOffscreen
+                $w = [double]$r.Width; $h = [double]$r.Height
+                $visible = (-not $off) -and $w -gt 1 -and $h -gt 1
                 $aid = Clean-Text $c.AutomationId 80
-                if ($ACTION_TYPES -contains $type -and $aid -notin @('Minimize', 'Maximize', 'Close', 'SystemMenuBar')) {
+                $chromeBtn = $aid -in @('Minimize', 'Maximize', 'Close', 'SystemMenuBar')
+                $skipType = $type -in @('TitleBar', 'ScrollBar', 'Separator', 'Thumb')
+                if ($visible -and -not $chromeBtn -and -not $skipType -and $ACTION_TYPES -contains $type) {
                     $help = Clean-Text $c.HelpText 120
                     if ($name.Length -gt 0 -or $help.Length -gt 0 -or $type -eq 'Edit' -or $type -eq 'Document') {
                         $el = [ordered]@{
@@ -176,19 +211,34 @@ function Get-Table([string]$app) {
                                 try {
                                     $vp = $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
                                     $val = Clean-Text $vp.Current.Value 200
-                                    if ($val.Length -gt 0 -and -not $isPwd) { $el.value = $val }
+                                    if ($val.Length -gt 0 -and $val -ne $null) { $el.value = $val }
                                 } catch {}
                             }
                         }
-                        if ($null -ne $el) { [void]$actionList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el }) }
+                        if ($null -ne $el) { [void]$actionList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el; Kind = 'action' }) }
                     }
-                } elseif ($type -eq 'Text' -and $name.Length -gt 0 -and $name.Length -le 120) {
+                } elseif ($visible -and -not $chromeBtn -and -not $skipType -and $type -eq 'Text' -and $name.Length -gt 0 -and $name.Length -le 120) {
                     $el = [ordered]@{
                         role = 'AXStaticText'; title = $name; id = ''; label = ''; placeholder = ''; value = ''
                         enabled = [bool]$c.IsEnabled; x = [int][math]::Floor($r.Left); y = [int][math]::Floor($r.Top)
                         w = [int][math]::Ceiling($w); h = [int][math]::Ceiling($h)
                     }
-                    [void]$textList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el })
+                    [void]$textList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el; Kind = 'text' })
+                } elseif ($visible -and -not $chromeBtn -and -not $skipType -and $w -gt 40 -and $h -gt 40 -and ($type -in @('Pane', 'Group', 'Custom', 'List', 'DataGrid', 'Table', 'Tree', 'Document'))) {
+                    # Scrollable containers are not actionable buttons, but the model can scroll them with `scroll #N`.
+                    $isScroll = $false
+                    try {
+                        $sp = $node.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+                        if ($null -ne $sp -and ($sp.Current.VerticallyScrollable -or $sp.Current.HorizontallyScrollable)) { $isScroll = $true }
+                    } catch {}
+                    if ($isScroll) {
+                        $el = [ordered]@{
+                            role = 'AXScrollArea'; title = $name; id = $aid; label = ''; placeholder = ''; value = ''
+                            enabled = [bool]$c.IsEnabled; x = [int][math]::Floor($r.Left); y = [int][math]::Floor($r.Top)
+                            w = [int][math]::Ceiling($w); h = [int][math]::Ceiling($h)
+                        }
+                        [void]$actionList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el; Kind = 'scroll' })
+                    }
                 }
             }
         }
@@ -234,8 +284,12 @@ function Invoke-Act($req) {
         return @{ ok = $false; error = "stale_target: element #$n is no longer available; read a new table" }
     }
     try {
-        $type = $cur.ControlType.ProgrammaticName
-        if ($type.StartsWith('ControlType.')) { $type = $type.Substring(12) }
+        $type = ''
+        $tp = $cur.ControlType
+        if ($null -ne $tp) {
+            $pn = [string]$tp.ProgrammaticName
+            if ($pn.StartsWith('ControlType.')) { $type = $pn.Substring(12) } else { $type = $pn }
+        }
     } catch { return @{ ok = $false; error = "stale_target: element #$n changed" } }
     if ($type -ne $item.Type) { return @{ ok = $false; error = "stale_target: element #$n changed type from $($item.Type) to $type" } }
     $name = Clean-Text $cur.Name
@@ -276,6 +330,31 @@ function Invoke-Act($req) {
             $pat.SetValue($text); $via = 'ValuePattern'
         } elseif ($verb -eq 'el_focus') {
             $ae.SetFocus(); $via = 'SetFocus'
+        } elseif ($verb -eq 'el_scroll') {
+            $dir = ([string]$req.direction).ToLower()
+            $count = [int]$req.count
+            if ($count -lt 1) { $count = 1 }
+            if ($count -gt 10) { $count = 10 }
+            $pat = $ae.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+            if ($null -eq $pat) { return @{ ok = $false; error = "element #$n does not support ScrollPattern in Background mode" } }
+            $SC = [System.Windows.Automation.ScrollAmount]
+            if ($dir -eq 'down' -or $dir -eq 'up') {
+                if (-not $pat.Current.VerticallyScrollable) { return @{ ok = $false; error = "element #$n is not vertically scrollable" } }
+                for ($i = 0; $i -lt $count; $i++) {
+                    if ($dir -eq 'down') { $pat.Scroll($SC::NoAmount, $SC::LargeIncrement) } else { $pat.Scroll($SC::NoAmount, $SC::LargeDecrement) }
+                    Start-Sleep -Milliseconds 70
+                }
+                $via = 'ScrollPattern'
+            } elseif ($dir -eq 'right' -or $dir -eq 'left') {
+                if (-not $pat.Current.HorizontallyScrollable) { return @{ ok = $false; error = "element #$n is not horizontally scrollable" } }
+                for ($i = 0; $i -lt $count; $i++) {
+                    if ($dir -eq 'right') { $pat.Scroll($SC::LargeIncrement, $SC::NoAmount) } else { $pat.Scroll($SC::LargeDecrement, $SC::NoAmount) }
+                    Start-Sleep -Milliseconds 70
+                }
+                $via = 'ScrollPattern'
+            } else {
+                return @{ ok = $false; error = "unknown scroll direction '$dir'; use up, down, left or right" }
+            }
         } else {
             return @{ ok = $false; error = "unknown element verb $verb" }
         }
@@ -296,18 +375,19 @@ while ($true) {
         $op = [string]$req.op
         if ($op -eq 'quit') { Write-Resp @{ ok = $true }; break }
         elseif ($op -eq 'probe') {
-            $found = Find-TargetWindows ([string]$req.app)
+            $found = Find-TargetWindows ([string]$req.app) ([int64]$req.hwnd) ([int]$req.pid)
             if (-not $found.ok) { $resp = @{ ok = $false; error = $found.error } }
             else {
                 $w = $found.windows[0]
                 $resp = @{ ok = $true; title = $w.Title; pid = $w.Pid; hwnd = $w.Hwnd; class = $w.Class; via = $w.Via; left = $w.Left; top = $w.Top; width = $w.Width; height = $w.Height; windows = $found.windows.Count }
             }
         }
-        elseif ($op -eq 'table') { $resp = Get-Table ([string]$req.app) }
+        elseif ($op -eq 'table') { $resp = Get-Table ([string]$req.app) ([int64]$req.hwnd) ([int]$req.pid) }
         elseif ($op -eq 'act') { $resp = Invoke-Act $req }
         else { $resp = @{ ok = $false; error = "unknown op $op" } }
     } catch {
-        $resp = @{ ok = $false; error = ("helper error: " + $_.Exception.Message) }
+        $ln = $_.InvocationInfo.ScriptLineNumber
+        $resp = @{ ok = $false; error = ("helper error at line ${ln}: " + $_.Exception.Message) }
     }
     Write-Resp $resp
 }

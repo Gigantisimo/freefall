@@ -26,13 +26,14 @@ class ExecResult:
 
 class Executor:
     def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False,
-                 element_backend=None, background: bool = False):
+                 element_backend=None, background: bool = False, direct_backend=None):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
         self.element_backend = element_backend
         self.background = background
+        self.direct_backend = direct_backend
         self.held = HeldState()
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
@@ -50,9 +51,28 @@ class Executor:
             if not self.live:
                 return res  # dry-run: planned, nothing posted
             try:
+                kwargs = {}
+                if cmd.verb == "el_scroll":
+                    kwargs = {"direction": cmd.args["direction"], "count": cmd.args.get("count", 1)}
                 await asyncio.to_thread(
-                    self.element_backend.act, cmd.verb, cmd.args["el"], cmd.args.get("text")
+                    self.element_backend.act, cmd.verb, cmd.args["el"], cmd.args.get("text"), **kwargs
                 )
+                res.injected = True
+            except Exception as exc:
+                res.error = str(exc)[:300]
+            res.posted_t = self.clock.now()
+            return res
+        if self.direct_backend is not None and cmd.verb in INPUT_VERBS and cmd.verb != "wait":
+            # A backend that speaks its own protocol instead of OS input events
+            # (the headless browser over CDP). Browser state is not held locally.
+            res.posted_t = self.clock.now()
+            if not self.live:
+                return res  # dry-run: planned, nothing sent
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                return res
+            try:
+                await asyncio.to_thread(self.direct_backend.execute_command, cmd, frame)
                 res.injected = True
             except Exception as exc:
                 res.error = str(exc)[:300]
