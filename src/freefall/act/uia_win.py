@@ -186,13 +186,15 @@ class WindowsUia:
 
     # ------------------------------------------------------------------- action API
     def act(self, verb: str, n: int, text: str | None = None, *, direction: str | None = None,
-            count: int = 1) -> str:
+            count: int = 1, force_raw: bool = False) -> str:
         req = {"op": "act", "verb": verb, "n": int(n)}
         if text is not None:
             req["text"] = text
         if verb == "el_scroll":
             req["direction"] = direction or "down"
             req["count"] = int(count)
+        if force_raw:
+            req["force_raw"] = True  # tests: skip UIA patterns and exercise raw window messages
         resp = self._call(req)
         if not resp.get("ok"):
             raise UiaError(str(resp.get("error") or "UI Automation action failed")[:300])

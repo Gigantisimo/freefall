@@ -16,6 +16,19 @@ public static class FreefallDpi {
 "@
     [FreefallDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 } catch {}
+try {
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FreefallMsg {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lParam, int maxCount);
+}
+"@
+} catch {}
 
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
@@ -239,6 +252,29 @@ function Get-Table([string]$app, [int64]$onlyHwnd = 0, [int]$onlyPid = 0) {
                         }
                         [void]$actionList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el; Kind = 'scroll' })
                     }
+                } elseif ($visible -and -not $skipType -and ($type -eq 'Pane' -or $type -eq 'Custom') -and $aid -match '^\d+$') {
+                    # Legacy WinForms/Win32 controls often surface as Pane/Custom with AutomationId = HWND.
+                    # Name them by their native window class so raw window messages can act on them.
+                    $clsName = ''
+                    try {
+                        $sb = New-Object System.Text.StringBuilder 128
+                        [void][FreefallMsg]::GetClassNameW([IntPtr][int64]$aid, $sb, 128)
+                        $clsName = $sb.ToString().ToUpper()
+                    } catch {}
+                    $rawRole = ''
+                    if ($clsName -match 'BUTTON') { $rawRole = 'AXButton' }
+                    elseif ($clsName -match 'EDIT|RICHEDIT') { $rawRole = 'AXTextField' }
+                    elseif ($clsName -match 'COMBOBOX') { $rawRole = 'AXComboBox' }
+                    if ($rawRole -ne '') {
+                        $ph = ''
+                        if ($name.Length -eq 0 -and $rawRole -ne 'AXButton') { $ph = 'Edit' }
+                        $el = [ordered]@{
+                            role = $rawRole; title = $name; id = $aid; label = ''; placeholder = $ph; value = ''
+                            enabled = [bool]$c.IsEnabled; x = [int][math]::Floor($r.Left); y = [int][math]::Floor($r.Top)
+                            w = [int][math]::Ceiling($w); h = [int][math]::Ceiling($h)
+                        }
+                        [void]$actionList.Add(@{ El = $node; Type = $type; Name = $name; Data = $el; Kind = 'raw' })
+                    }
                 }
             }
         }
@@ -298,10 +334,18 @@ function Invoke-Act($req) {
     try { $isPwd = [bool]$cur.IsPassword } catch {}
     if ($isPwd) { return @{ ok = $false; error = "element #$n is a password field; refusing" } }
     if (-not [bool]$cur.IsEnabled) { return @{ ok = $false; error = "element #$n is disabled" } }
+    $natHwnd = [int64]0
+    try { $natHwnd = [int64]$cur.NativeWindowHandle } catch {}
+    if ($natHwnd -eq 0) {
+        $curAid = Clean-Text $cur.AutomationId 40
+        if ($curAid -match '^\d+$') { $natHwnd = [int64]$curAid }
+    }
+    $forceRaw = ($req.force_raw -eq $true)
     $via = ''
     try {
         if ($verb -eq 'el_press') {
             $done = $false
+            if (-not $forceRaw) {
             foreach ($pair in @(
                 @([System.Windows.Automation.InvokePattern]::Pattern, 'InvokePattern', 'Invoke'),
                 @([System.Windows.Automation.TogglePattern]::Pattern, 'TogglePattern', 'Toggle'),
@@ -319,15 +363,52 @@ function Invoke-Act($req) {
                     }
                 } catch {}
             }
+            }
             if (-not $done) {
                 if ($type -eq 'Edit' -or $type -eq 'Document' -or $type -eq 'ComboBox') { $ae.SetFocus(); $via = 'SetFocus' }
-                else { return @{ ok = $false; error = "element #$n ($($item.Role)) does not support Invoke, Toggle, Select or Expand in Background mode" } }
+                elseif ($natHwnd -ne 0 -and ($item.Role -in @('AXButton', 'AXCheckBox', 'AXRadioButton', 'AXMenuButton'))) {
+                    # Raw window message: BM_CLICK to the control's own window, no UIA InvokePattern needed.
+                    [void][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+                    $via = 'raw:BM_CLICK'
+                }
+                else { return @{ ok = $false; error = "element #$n ($($item.Role)) does not support Invoke, Toggle, Select or Expand in Background mode and has no native handle for raw BM_CLICK" } }
             }
         } elseif ($verb -eq 'el_type') {
             $text = [string]$req.text
-            $pat = $ae.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-            if ($null -eq $pat) { return @{ ok = $false; error = "element #$n does not support ValuePattern; type into it in Drive mode" } }
-            $pat.SetValue($text); $via = 'ValuePattern'
+            $pat = $null
+            if (-not $forceRaw) {
+                try { $pat = $ae.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) } catch {}
+            }
+            if ($null -ne $pat) {
+                $pat.SetValue($text); $via = 'ValuePattern'
+            } elseif ($natHwnd -ne 0) {
+                # Raw window messages to the control's own HWND: WM_SETTEXT, then read back with WM_GETTEXT;
+                # if that fails, select all (EM_SETSEL) and replace (EM_REPLACESEL).
+                $WM_SETTEXT = 0x000C; $WM_GETTEXT = 0x000D; $WM_GETTEXTLENGTH = 0x000E; $EM_SETSEL = 0x00B1; $EM_REPLACESEL = 0x00C2
+                $want = ($text -replace "`r`n", "`n")
+                [void][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, $WM_SETTEXT, [IntPtr]::Zero, $text)
+                Start-Sleep -Milliseconds 50
+                $got = ''
+                for ($try = 0; $try -lt 2; $try++) {
+                    $len = [int][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, $WM_GETTEXTLENGTH, [IntPtr]::Zero, [IntPtr]::Zero)
+                    $sb = New-Object System.Text.StringBuilder ($len + 2)
+                    [void][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, $WM_GETTEXT, [IntPtr]($len + 1), $sb)
+                    $got = ($sb.ToString() -replace "`r`n", "`n")
+                    if ($got -eq $want) { break }
+                    if ($try -eq 0) {
+                        [void][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
+                        [void][FreefallMsg]::SendMessageW([IntPtr]$natHwnd, $EM_REPLACESEL, [IntPtr]1, $text)
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+                if ($got -ne $want) {
+                    $preview = $got.Substring(0, [Math]::Min(60, $got.Length))
+                    return @{ ok = $false; error = "raw WM_SETTEXT readback mismatch on element #$n (got '$preview'); use Drive mode" }
+                }
+                $via = 'raw:WM_SETTEXT'
+            } else {
+                return @{ ok = $false; error = "element #$n has no ValuePattern and no native window handle for raw input; use Drive mode" }
+            }
         } elseif ($verb -eq 'el_focus') {
             $ae.SetFocus(); $via = 'SetFocus'
         } elseif ($verb -eq 'el_scroll') {

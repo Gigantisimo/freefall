@@ -238,6 +238,37 @@ def test_uia_act_scroll_request_and_hwnd_targeting():
     assert seen[-1] == {"op": "act", "verb": "el_scroll", "n": 1, "direction": "down", "count": 2}
 
 
+def test_uia_act_force_raw_sends_the_flag_for_raw_window_message_tests():
+    seen = []
+
+    def fake_call(req, timeout=None):
+        seen.append(req)
+        return {"ok": True, "via": "raw:WM_SETTEXT"}
+
+    uia = WindowsUia("app")
+    uia._call = fake_call
+    assert uia.act("el_type", 3, "hello", force_raw=True) == "raw:WM_SETTEXT"
+    assert seen[-1] == {"op": "act", "verb": "el_type", "n": 3, "text": "hello", "force_raw": True}
+    uia.act("el_press", 4)
+    assert "force_raw" not in seen[-1]
+
+
+def test_wgc_backend_reports_missing_optional_extra(monkeypatch):
+    import freefall.act.wgc_win as wgc
+    from freefall.act.wgc_win import WgcError, WgcWindowBackend
+
+    def missing():
+        raise WgcError('Windows.Graphics.Capture needs the optional WinRT packages: pip install -e ".[wgc]"')
+
+    monkeypatch.setattr(wgc, "_load_winrt", missing)
+    b = WgcWindowBackend(123)
+    try:
+        with pytest.raises(WgcError, match="optional WinRT packages"):
+            b.grab(DisplayGeometry(1, 0.0, 0.0, 100.0, 100.0, 1.0, True), 1280)
+    finally:
+        b.close()
+
+
 def test_uia_act_error_and_probe_failure_are_reported():
     uia = WindowsUia("nope")
     uia._call = lambda req, timeout=None: {"ok": False, "error": "no running process named 'nope'"}

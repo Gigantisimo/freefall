@@ -69,6 +69,20 @@ dependencies = [
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
+# Windows.Graphics.Capture per-window capture for WinUI/GPU windows in --mode background.
+wgc = [
+  "winrt-runtime==4.2.1",
+  "winrt-Windows.AI.MachineLearning==4!10.0.28000.3231",
+  "winrt-Windows.Foundation==4!10.0.28000.3231",
+  "winrt-Windows.Foundation.Collections==4!10.0.28000.3231",
+  "winrt-Windows.Graphics==4!10.0.28000.3231",
+  "winrt-Windows.Graphics.Capture==4!10.0.28000.3231",
+  "winrt-Windows.Graphics.Capture.Interop==4.0.0",
+  "winrt-Windows.Graphics.DirectX==4!10.0.28000.3231",
+  "winrt-Windows.Graphics.DirectX.Direct3D11==4!10.0.28000.3231",
+  "winrt-Windows.Graphics.Imaging==4!10.0.28000.3231",
+  "winrt-Windows.Storage.Streams==4!10.0.28000.3231",
+]
 dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", "pygments==2.21.0"]
 
 [project.scripts]

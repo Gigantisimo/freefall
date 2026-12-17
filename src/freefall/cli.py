@@ -423,7 +423,7 @@ async def _run_async(args, cfg: Config) -> int:
     ring = FrameRing(cfg.ring_size)
     uia = None
     cdp = None
-    bg_capture = getattr(args, "bg_capture", "window")
+    bg_capture = getattr(args, "bg_capture", "auto")
 
     if browser_mode:
         from .act.cdp_browser import CdpBrowser
@@ -476,6 +476,7 @@ async def _run_async(args, cfg: Config) -> int:
                 "(UI Automation elements; capture=screen, whole display visible)")
         else:
             from .act.printwindow import PrintWindowBackend, window_bounds
+            from .act.wgc_win import WgcWindowBackend
 
             try:
                 left, top, w, h = window_bounds(hwnd)
@@ -486,17 +487,32 @@ async def _run_async(args, cfg: Config) -> int:
                 await aclose_all()
                 return 2
             display = DisplayGeometry(1, float(left), float(top), float(w), float(h), 1.0, True)
-            backend = PrintWindowBackend(hwnd)
-            try:  # fail early when PrintWindow returns blank (WinUI/GPU apps)
-                await asyncio.to_thread(backend.grab, display, cfg.max_edge)
-            except Exception as exc:
-                out(f"per-window capture unavailable: {exc}")
+            backend = None
+            errors: list[str] = []
+            if bg_capture in ("auto", "window"):
+                try:  # classic Win32 capture; blank for WinUI/GPU windows
+                    cand = PrintWindowBackend(hwnd)
+                    await asyncio.to_thread(cand.grab, display, cfg.max_edge)
+                    backend = cand
+                except Exception as exc:
+                    errors.append(f"printwindow: {exc}")
+            if backend is None and bg_capture in ("auto", "wgc"):
+                try:
+                    cand = WgcWindowBackend(hwnd)
+                    await asyncio.to_thread(cand.grab, display, cfg.max_edge)
+                    backend = cand
+                except Exception as exc:
+                    errors.append(f"wgc: {exc}")
+            if backend is None:
+                out("per-window capture unavailable: " + "; ".join(errors or ["no backend selected"])
+                    + ". Try --bg-capture screen (whole display, not private).")
                 uia.close()
                 tele.close()
                 await aclose_all()
                 return 2
             out(f"private target: {info.get('title', '')!r} app={args.private} pid={info.get('pid')} hwnd={hwnd} "
-                f"(UI Automation elements; per-window capture {w}x{h} px; pointer/keyboard input disabled)")
+                f"(UI Automation elements; per-window capture via {backend.name} {w}x{h} px; "
+                "pointer/keyboard input disabled)")
         uia.ring = ring
         uia.display = display
     else:
@@ -572,6 +588,9 @@ async def _run_async(args, cfg: Config) -> int:
                 tele.close()
                 await aclose_all()
                 capturer.stop()
+                close_backend = getattr(backend, "close", None)
+                if callable(close_backend):
+                    close_backend()
                 if uia:
                     uia.close()
                 if cdp:
@@ -601,6 +620,9 @@ async def _run_async(args, cfg: Config) -> int:
     finally:
         executor.release_all()
         capturer.stop()
+        close_backend = getattr(backend, "close", None)
+        if callable(close_backend):
+            close_backend()
         if monitor:
             monitor.stop()
         if uia:
@@ -675,7 +697,7 @@ def cmd_run(args) -> int:
         if not private or not private.strip():
             print("refusing --mode background: pass --private APP (executable name, e.g. CalculatorApp, explorer, notepad)")
             return 2
-    elif private or getattr(args, "private_pid", None) or getattr(args, "private_hwnd", None) or getattr(args, "bg_capture", "window") != "window":
+    elif private or getattr(args, "private_pid", None) or getattr(args, "private_hwnd", None) or getattr(args, "bg_capture", "auto") != "auto":
         print("refusing --private/--private-pid/--private-hwnd/--bg-capture: they only work with --mode background")
         return 2
     if browser_mode:
@@ -835,9 +857,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="narrow --mode background to one process id (when several windows share the app name)")
     r.add_argument("--private-hwnd", metavar="HWND",
                    help="narrow --mode background to one top-level window handle (decimal or 0x hex)")
-    r.add_argument("--bg-capture", choices=["window", "screen"], default="window",
-                   help="background capture: window = target window only via PrintWindow (default, private); "
-                        "screen = whole display (needed for some WinUI/GPU apps); works with --mode background")
+    r.add_argument("--bg-capture", choices=["auto", "window", "wgc", "screen"], default="auto",
+                   help="background capture: auto = PrintWindow, falling back to Windows.Graphics.Capture (wgc) for "
+                        "WinUI/GPU windows (default, private); window = PrintWindow only; wgc = Windows.Graphics.Capture "
+                        "only (needs the wgc extra); screen = whole display (not private); with --mode background")
     r.add_argument("--url", help="start URL (http/https) for --mode browser")
     r.set_defaults(func=cmd_run)
 
