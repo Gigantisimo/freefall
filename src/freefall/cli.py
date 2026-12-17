@@ -430,11 +430,29 @@ async def _run_async(args, cfg: Config) -> int:
     unit = "px" if sys.platform == "win32" else "pt"
     out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
+
+    uia = None
+    background = getattr(args, "mode", "pixels") == "background"
+    if background:
+        from .act.uia_win import WindowsUia
+
+        uia = WindowsUia(args.private, ring=ring, display=display)
+        try:
+            info = await asyncio.to_thread(uia.probe)
+        except Exception as exc:
+            out(f"background target unavailable: {exc}")
+            uia.close()
+            tele.close()
+            await aclose_all()
+            return 2
+        out(f"private target: {info.get('title', '')!r} app={args.private} pid={info.get('pid')} "
+            f"hwnd={info.get('hwnd')} (UI Automation elements; capture stays whole display; "
+            "pointer/keyboard input disabled)")
     capturer.start()
 
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
+    executor = Executor(exec_backend, clock, killswitch, live=live, element_backend=uia, background=background)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
     # One-shot CLI runs get an in-memory task store: reusing ~/.freefall/tasks.sqlite
@@ -446,6 +464,7 @@ async def _run_async(args, cfg: Config) -> int:
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        elements=uia,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,
@@ -472,6 +491,8 @@ async def _run_async(args, cfg: Config) -> int:
                 tele.close()
                 await aclose_all()
                 capturer.stop()
+                if uia:
+                    uia.close()
                 return 2
         else:
             out("input tap on: Esc twice within 1 s stops everything" + ("; your input pauses the agent" if live else ""))
@@ -498,6 +519,8 @@ async def _run_async(args, cfg: Config) -> int:
         capturer.stop()
         if monitor:
             monitor.stop()
+        if uia:
+            uia.close()
         if voice_task:
             voice_task.cancel()
         await aclose_all()
@@ -555,6 +578,18 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
+    background = getattr(args, "mode", "pixels") == "background"
+    private = getattr(args, "private", None)
+    if background:
+        if sys.platform != "win32":
+            print("refusing --mode background: the UI Automation backend is implemented on Windows only")
+            return 2
+        if not private or not private.strip():
+            print("refusing --mode background: pass --private APP (executable name, e.g. CalculatorApp, explorer, notepad)")
+            return 2
+    elif private:
+        print("refusing --private: use --mode background (UI Automation Background mode)")
+        return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
@@ -565,7 +600,11 @@ def cmd_run(args) -> int:
             return 2
         cfg.dry_run = False
         if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+            if background:
+                print(f"LIVE Background mode acts on {private!r} through UI Automation without moving the pointer. "
+                      "Esc twice stops it.")
+            else:
+                print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
             if input("Type 'live' to continue: ").strip() != "live":
                 print("aborted")
                 return 2
@@ -687,6 +726,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
+    r.add_argument("--mode", choices=["pixels", "background"], default="pixels",
+                   help="pixels: screen + mouse/keyboard input (default); background: act on UI Automation "
+                        "elements of --private APP without moving the pointer (Windows)")
+    r.add_argument("--private", metavar="APP",
+                   help="target app executable name for --mode background (e.g. CalculatorApp, explorer, notepad)")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")

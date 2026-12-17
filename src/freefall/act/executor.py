@@ -25,18 +25,42 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False,
+                 element_backend=None, background: bool = False):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.element_backend = element_backend
+        self.background = background
         self.held = HeldState()
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
-            res.error = "element commands need a client with an element table"
+            # Element ids only mean something with the table they came from: a
+            # client's (server path) or the local Windows UIA backend.
+            if self.element_backend is None:
+                res.error = "element commands need a client with an element table"
+                return res
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                return res
+            res.posted_t = self.clock.now()
+            if not self.live:
+                return res  # dry-run: planned, nothing posted
+            try:
+                await asyncio.to_thread(
+                    self.element_backend.act, cmd.verb, cmd.args["el"], cmd.args.get("text")
+                )
+                res.injected = True
+            except Exception as exc:
+                res.error = str(exc)[:300]
+            res.posted_t = self.clock.now()
+            return res
+        if self.background and cmd.verb in INPUT_VERBS and cmd.verb != "wait":
+            res.error = ("background mode: pointer and keyboard input is disabled; use element commands "
+                         "(press #N, type #N \"text\", focus #N) from the element list")
             return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
